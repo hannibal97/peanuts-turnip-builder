@@ -1,0 +1,111 @@
+name: Compilar Driver Turnip
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_version:
+        description: 'Versión o rama de Mesa (ej. mesa-26.3.1, mesa-26.2.0 o main)'
+        required: true
+        default: 'mesa-26.3.1'
+      driver_name:
+        description: 'Nombre visible del driver en el emulador'
+        required: true
+        default: 'Turnip Custom Build'
+
+permissions:
+  contents: write
+
+jobs:
+  build-turnip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias de compilación
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build meson python3-mako python3-pip \
+            pkg-config glslang-tools libvulkan-dev zip curl gettext-base
+          pip3 install --break-system-packages pyyaml
+
+      - name: Configurar Android NDK
+        uses: android-actions/setup-ndk@v3
+        with:
+          ndk-version: r29
+          add-to-path: true
+
+      - name: Clonar código fuente de Mesa
+        run: |
+          git clone --depth 1 --branch "${{ inputs.mesa_version }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa_src
+
+      - name: Aplicar parches propios (opcional)
+        run: |
+          if [ -d "patches" ] && [ "$(ls -A patches/*.patch 2>/dev/null)" ]; then
+            cd mesa_src
+            for p in ../patches/*.patch; do
+              echo "Aplicando $p"
+              git apply "$p"
+            done
+          else
+            echo "Sin parches personalizados en la carpeta patches/"
+          fi
+
+      - name: Configurar y compilar Turnip (Android arm64)
+        run: |
+          cat << 'EOF' > android-arm64.ini
+          [binaries]
+          c = '$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang'
+          cpp = '$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android31-clang++'
+          ar = '$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar'
+          strip = '$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip'
+          pkgconfig = '/usr/bin/pkg-config'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8-a'
+          endian = 'little'
+          EOF
+          envsubst < android-arm64.ini > android-arm64-resolved.ini
+
+          meson setup build-turnip mesa_src \
+            --cross-file android-arm64-resolved.ini \
+            -Dbuildtype=release \
+            -Dplatforms=android \
+            -Dplatform-sdk-version=33 \
+            -Dandroid-stub=true \
+            -Dgallium-drivers= \
+            -Dvulkan-drivers=freedreno \
+            -Dfreedreno-kkgsl=true \
+            -Dvulkan-icd-dir=/system/vendor/etc/vulkan/icd.d \
+            -Dstrip=true
+
+          ninja -C build-turnip
+
+      - name: Empaquetar ZIP para Peanuts Native
+        run: |
+          mkdir -p driver_pkg
+          cp build-turnip/src/freedreno/vulkan/libvulkan_freedreno.so driver_pkg/
+          cat << 'EOF' > driver_pkg/meta.json
+          {
+            "schemaVersion": 1,
+            "name": "${{ inputs.driver_name }}",
+            "description": "Compilado desde cero en GitHub Actions (${{ inputs.mesa_version }})",
+            "author": "hannibal97",
+            "packageVersion": "${{ inputs.mesa_version }}",
+            "vendor": "Mesa / Turnip",
+            "driverVersion": "${{ inputs.mesa_version }}",
+            "minApi": 31,
+            "libraryName": "libvulkan_freedreno.so"
+          }
+          EOF
+          cd driver_pkg && zip -r ../Turnip-${{ inputs.mesa_version }}.zip .
+
+      - name: Subir ZIP generado (Artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Turnip-${{ inputs.mesa_version }}
+          path: Turnip-${{ inputs.mesa_version }}.zip
